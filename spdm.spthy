@@ -1,0 +1,440 @@
+/*
+   Protocol:    SPDM
+   Modeler:     Athul Dhanesh 7058434, Moustafa Said 7024414
+   Date:        March 2026
+
+   Status:      WIP
+
+   Description of protocol.
+*/
+
+theory SPDM // DO NOT CHANGE!
+begin
+
+builtins:  signing, diffie-hellman
+
+functions: pk/1, sign/2,verify/3,true/0, hmac/2, hkdf/3, h/1
+
+
+/************************/
+/*     RESTRICTIONS     */
+/************************/
+
+//this ensures that there is only one certificate authority that creates the certificate
+restriction OnlyOnceV:
+  "All #i #j x. OnlyOnceV(x)@#i & OnlyOnceV(x)@#j ==> #i = #j"
+
+
+
+
+/************************/
+/*        RULES         */
+/************************/
+
+//single CA
+rule Init_Root_CA:
+  let
+    // The root certificate is self-signed by the CA
+    rootCert = sign(<'CA', pk(~ltkCA)>, ~ltkCA)
+  in
+  [ Fr(~ltkCA) ]
+  --[ OnlyOnceV('CA') ]->
+  [
+    !Ltk_CA(~ltkCA),                     // Store CA's private key securely for signing
+    !Pk_CA(pk(~ltkCA)),                  // Store CA's public key for verifications
+    !Cert('CA', pk(~ltkCA), rootCert),   // Store the self-signed root certificate
+    Out(<'CA', pk(~ltkCA), rootCert>)    // Publish the CA identity, public key, and cert
+  ]
+  
+  
+  
+  //to initialize the device identity for the parties that are taking part in the interaction
+  rule Init_Device_Identity:
+  let
+    // The CA signs the device's identifier and public key to create the certificate
+    deviceCert = sign(<$DeviceID, pk(~ltkDevice)>, ~ltkCA)
+  in
+  [ 
+    Fr(~ltkDevice),                      // Generate fresh private key for the device
+    !Ltk_CA(~ltkCA)                      // CA uses its private key to issue the certificate
+  ]
+  --[ 
+    DeviceInitialized($DeviceID) 
+  ]->
+  [
+    !Ltk($DeviceID, ~ltkDevice),                  // Store the device's private key
+    !Cert($DeviceID, pk(~ltkDevice), deviceCert), // Store the device's certificate
+    Out(<$DeviceID, pk(~ltkDevice), deviceCert>)  // Publish the device certificate
+  ]
+  
+  
+rule Initiator_Verifies_Responder_Cert:
+  [
+    !Pk_CA(pkCA),                                 
+    In( <$Responder, pkResponder, deviceCert> )   // Initiator receives the Responder's credentials
+  ]
+  --[ 
+    // Verify that the signature on the certificate was made by the CA and correctly binds the $Responder identity to pkResponder
+    _restrict( verify(deviceCert, <$Responder, pkResponder>, pkCA) = true ),
+    //used to log if the initiator successfully verified the certificate of the responder
+    ResponderCertVerified($Responder, pkResponder)
+  ]->
+  [
+    // If verification passes, the Initiator stores the trusted public key for the Responder
+    State_Initiator_Trusts($Responder, pkResponder)
+  ]
+
+//................................vca part......................................................................
+  
+rule Initialize_Roles_and_VCA:
+  let
+    // The VCA transcript agreed upon by both roles
+    VCA_Transcript = < ~Version, ~Capabilities, ~Algorithms, initCert, respCert>
+  in
+  [
+    //certificates for both endpoints
+    !Cert($Initiator, pkInit, initCert),
+    !Cert($Responder, pkResp, respCert),
+    
+	Fr(~Version),
+	Fr(~Capabilities),
+	Fr(~Algorithms)
+  ]
+  --[ 
+    // Action fact that a connection was initialized
+    ConnectionStarted($Initiator, $Responder, ~Version, VCA_Transcript) 
+  ]->
+  [
+    //   Initialize the separate connections for both endpoints.
+    // identities are ordered differently for party on both sides of the connection.
+    State_Initiator_VCA($Initiator, $Responder, ~Version, pkResp, respCert, VCA_Transcript),
+    State_Responder_VCA($Responder, $Initiator, ~Version, pkInit, initCert, VCA_Transcript),
+    Out(< ~Version, ~Capabilities, ~Algorithms>)
+  ]
+
+  //........................................measurements part..............................
+
+
+rule Initiator_Sends_Get_Measurements:
+  [ 
+   
+    State_Initiator_VCA($Initiator, $Responder, Version, pkResp, respCert, VCA_Transcript) 
+  ]
+  --[ 
+    // Action fact 
+    GetMeasurementsRequested($Initiator, $Responder) 
+  ]->
+  [
+    // Re-emit the exact same state so this step can be executed multiple times,or so the Initiator can later transition to the Key Exchange phase.
+    State_Initiator_VCA($Initiator, $Responder, Version, pkResp, respCert, VCA_Transcript),
+    
+    // Send the message containing the Version and Get Measurements Code in the clear
+    Out( <Version, 'GET_MEASUREMENTS'> )
+  ]
+
+
+rule Responder_Replies_Measurements:
+  [
+    // Responder's VCA state to ensure it matches the requested Version
+    State_Responder_VCA($Responder, $Initiator, Version, pkInit, initCert, VCA_Transcript),
+    
+    // Receive the specific request
+    In( <Version, 'GET_MEASUREMENTS'> ),
+    
+    // Generate a fresh value to represent the device  measurements
+    Fr(~measurements) 
+  ]
+  --[ 
+    MeasurementsSent($Responder, $Initiator, ~measurements) 
+  ]->
+  [
+    // Re-emit the VCA state
+    State_Responder_VCA($Responder, $Initiator, Version, pkInit, initCert, VCA_Transcript),
+    
+    // Reply with the Version,  Measurements Code, and the measurements 
+    Out( <Version, 'MEASUREMENTS', ~measurements> )
+  ]
+  
+  
+  
+rule Initiator_Receives_Measurements:
+  [
+    State_Initiator_VCA($Initiator, $Responder, Version, pkResp, respCert, VCA_Transcript),
+    
+    // Accept the response containing any measurements
+    In( <Version, 'MEASUREMENTS', measurements> )
+  ]
+  --[ 
+    MeasurementsReceived($Initiator, $Responder, measurements) 
+  ]->
+  [
+    // Re-emit the state
+    State_Initiator_VCA($Initiator, $Responder, Version, pkResp, respCert, VCA_Transcript)
+  ]
+  
+  //...............................key exchange part.........................
+  
+rule Initiator_Sends_KeyExchange:
+  let
+    // Create the message using the generator 'g' and the private share x which is randomly chosen
+    ke_request= <Version, 'KEY_EXCHANGE', 'g'^~x, ~nonceInit>
+  in
+  [ 
+    State_Initiator_VCA($Initiator, $Responder, Version, pkResp, respCert, VCA_Transcript),
+    Fr(~x),
+    Fr(~nonceInit)
+  ]
+ --[
+  Initiator_send_KE($Initiator, $Responder)
+  ]->
+  [ 
+    State_Initiator_KE($Initiator, $Responder, Version, pkResp, respCert, VCA_Transcript, ~x, ke_request),
+    Out( ke_request) 
+  ]
+  
+  
+rule Responder_Replies_KeyExchange:
+  let
+    // 1. Receive Initiator's DH public key (g_x) and nonce
+    ke_request= <Version, 'KEY_EXCHANGE', g_x, nonceInit>
+    
+    // 2. Compute DH Output using a secret value y 
+    dh_out = g_x^~y
+    
+    // 3. Prepare the response without HMAC and Signature
+    ke_response = <Version, 'KEY_EXCHANGE_RSP', 'g'^~y, ~nonceResp>
+    
+    // 4. Computing Transcript 1 (TS1)
+    TS1 = <VCA_Transcript, h(respCert), ke_request, ke_response>
+    
+    // 5. Deriving the finished keys using HKDF
+    finished_resp_key = hkdf(dh_out, TS1, 'finished resp')
+    finished_init_key = hkdf(dh_out, TS1, 'finished init')
+    
+    // 6. Compute Signature and HMAC over TS1
+    sig = sign(TS1, ~ltkResp)
+    mac = hmac(TS1, finished_resp_key)
+  in
+  [ 
+    State_Responder_VCA($Responder, $Initiator, Version, pkInit, initCert, VCA_Transcript),
+    !Ltk($Responder, ~ltkResp), 
+    !Cert($Responder, pkResp, respCert), 
+    In( ke_request),
+    Fr(~y),
+    Fr(~nonceResp)
+  ]
+ --[
+  Responder_send_KE($Initiator, $Responder)
+  ]->
+  [ 
+    // Store all context for the next steps
+    State_Responder_KE($Responder, $Initiator, Version, dh_out, TS1, finished_init_key, finished_resp_key),
+    Out( <ke_response, mac, sig> ) 
+  ]
+  
+  
+  //till here reachability is fine  
+  
+rule Initiator_Verifies_KE_and_Sends_Finish:
+  let
+    // 1. Reconstruct received base message
+    ke_response = <Version, 'KEY_EXCHANGE_RSP', g_y, nonceResp>
+    
+    // 2. Compute DH Output and TS1 locally
+    dh_out = g_y^~x
+    TS1 = <VCA_Transcript, h(respCert), ke_request, ke_response>
+    
+    // 3. Derive keys
+    finished_resp_key = hkdf(dh_out, TS1, 'finished resp')
+    finished_init_key = hkdf(dh_out, TS1, 'finished init')
+    
+    // 4. Compute TS2 and the Initiator's HMAC
+    finish_req = <Version, 'FINISH'>
+    TS2 = <TS1, finish_req>
+    init_mac = hmac(TS2, finished_init_key)
+  in
+  [ 
+    State_Initiator_KE($Initiator, $Responder, Version, pkResp, respCert, VCA_Transcript, ~x, ke_request),
+    
+    // PATTERN MATCHING: Accept only if the received MAC exactly matches our calculated HMAC
+    In( <ke_response, hmac(TS1, finished_resp_key), sig> ) 
+  ]
+  --[ 
+    // SIGNATURE VERIFICATION: Verify the signature over TS1 using the Responder's Public Key
+    _restrict( verify(sig, TS1, pkResp) = true ),
+    Initiator_verify_KE_and_send_FINISH( $Initiator, $Responder)
+  ]->
+  [ 
+    State_Initiator_Finish($Initiator, $Responder, Version, dh_out, TS2, finished_resp_key),
+    Out( <finish_req, init_mac> ) 
+  ]
+  
+  
+  
+rule Responder_Receives_Finish:
+  let
+    finish_req = <Version, 'FINISH'>
+    TS2 = <TS1, finish_req>
+    
+    // TS3 and Session Key derivation
+    finish_rsp = <Version, 'FINISH_RSP'>
+    TS3 = <TS2, finish_rsp>
+    session_key = hkdf(dh_out, TS3, 'sessionkey')
+    
+    // Assuming the Responder sends an HMAC in the response 
+    resp_mac = hmac(TS3, finished_resp_key) 
+  in
+  [ 
+    State_Responder_KE($Responder, $Initiator, Version, dh_out, TS1, finished_init_key, finished_resp_key),
+    
+    // PATTERN MATCHING: Verify Initiator's HMAC over TS2
+    In( <finish_req, hmac(TS2, finished_init_key)> ) 
+  ]
+  --[ 
+    // Log the successful agreement of the session key!
+    SessionKeyEstablished($Responder, $Initiator, session_key),
+    //the running and commit is being commented out because it leads to error
+   // Running($Responder, $Initiator, <'Initiator', 'Responder', session_key>),
+    //Commit($Responder, $Initiator, <'Responder', 'Initiator', session_key>)
+  ]->
+  [ 
+    Out( <finish_rsp, resp_mac> ) 
+  ]
+  
+  
+  
+  
+rule Initiator_Receives_Finish_Rsp:
+  let
+    finish_rsp = <Version, 'FINISH_RSP'>
+    TS3 = <TS2, finish_rsp>
+    session_key = hkdf(dh_out, TS3, 'sessionkey')
+  in
+  [ 
+    State_Initiator_Finish($Initiator, $Responder, Version, dh_out, TS2, finished_resp_key),
+    
+    // Verify Responder's final HMAC
+    In( <finish_rsp, hmac(TS3, finished_resp_key)> ) 
+  ]
+  --[ 
+    SessionKeyEstablished($Initiator, $Responder, session_key),
+    //the running and commit is being commented out because it leads to error
+	//Commit($Initiator, $Responder, <'Initiator', 'Responder', session_key>),
+   // Running($Initiator, $Responder, <'Responder', 'Initiator', session_key>)
+  ]->
+  [ ]
+  
+  
+/************************/
+/*        LEMMAS        */
+/************************/
+
+
+
+/*
+//helps trace if the certificate of the responder was verified
+lemma reachability_cert_verified:
+  exists-trace
+  "Ex Responder pkResponder #i #j.
+    // 1. The device must have been initialized
+    DeviceInitialized(Responder) @ i
+    
+    // 2. The initiator must successfully verify the certificate
+    & ResponderCertVerified(Responder, pkResponder) @ j
+    
+    // 3. The initialization must happen before the verification
+    & #i < #j"*/
+//this helps check if the VCA rule is rechable
+
+
+lemma reachability_VCA:
+  exists-trace
+  "Ex I R Version VCA_Transcript #i #j #k.
+     DeviceInitialized(I)@#i &
+     DeviceInitialized(R)@#j &
+     ConnectionStarted(I,R,Version,VCA_Transcript)@#k"
+  
+lemma reachability_Measurements:
+  exists-trace
+  "Ex I R meas #req_time #sent_time #recv_time.
+    // 1. Initiator requests measurements
+    GetMeasurementsRequested(I, R) @ req_time &
+    
+    // 2. Responder sends the measurements
+    MeasurementsSent(R, I, meas) @ sent_time &
+    
+    // 3. Initiator receives the measurements
+    MeasurementsReceived(I, R, meas) @ recv_time &
+    
+    // Ensure it happens in correct order
+    req_time < sent_time &
+    sent_time < recv_time
+  "
+//the lemma below helps prove the following two conditions but it is not being able to solve in tamarin because it is being terminated because of huge computation .
+//(1) The Initiator and Responder can reach the end of the protocol.
+//(2) The Initiator and Responder can agree on a common session key. 
+lemma reachability_KeyExchange_End_and_Agreement:
+  exists-trace
+  "Ex I R session_key #resp_time #init_time.
+    // 1. Responder finishes and derives the session key
+    SessionKeyEstablished(R, I, session_key) @ resp_time &
+    
+    // 2. Initiator finishes and derives the EXACT SAME session key
+    SessionKeyEstablished(I, R, session_key) @ init_time &
+    
+    // The Responder finishes its phase before the Initiator receives the final response
+    resp_time < init_time
+  "
+  
+lemma test_responder_finish:
+  exists-trace
+  "Ex R I K #i.
+     SessionKeyEstablished(R,I,K) @ #i"
+ 
+//this lemma helps prove one-sided authentication of the Responder holds   
+/*    
+lemma responder_authentication:
+  all-traces
+  "All init resp session_key #i.
+    // The Initiator successfully finishes and commits to the session
+    Commit(init, resp, <'Initiator', 'Responder', session_key>) @ i
+  ==>
+    // The Responder MUST have legitimately run the protocol
+    (Ex #j. Running(resp, init, <'Initiator', 'Responder', session_key>) @ j 
+            & j < i)"
+     
+     
+    */ 
+     
+//This lemma shows the one-sided authentication of the Initiator does not hold 
+/*lemma initiator_authentication_fails:
+  all-traces
+  "All resp init session_key #i.
+    // The Responder successfully finishes and commits to the session
+    Commit(resp, init, <'Responder', 'Initiator', session_key>) @ i
+  ==>
+    // The Initiator MUST have legitimately run the protocol
+    (Ex #j. Running(init, resp, <'Responder', 'Initiator', session_key>) @ j 
+            & j < i)"
+    */
+    
+    
+lemma reachability_ke_request:
+  exists-trace
+  "Ex I R #i.
+     Initiator_send_KE(I,R) @ #i"
+     
+lemma reachability_KE_reply:
+	exists-trace
+	"Ex I R #i.
+	Responder_send_KE(I,R) @ #i"  
+     
+lemma reachability_verify_KE_and_send_FINISH:
+	exists-trace
+	"Ex I R #i.   
+     	Initiator_verify_KE_and_send_FINISH(I, R) @ #i"
+end
+  
+
+
+

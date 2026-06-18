@@ -1,0 +1,406 @@
+ /*
+   Protocol:    IKEv2
+   Modeler:     Moustafa Said 7024414, Athul Dhanesh 7058434
+   Date:        March 2026
+
+   Status:      WIP
+
+   Description of protocol.
+*/
+
+
+
+theory IKE // DO NOT CHANGE!
+begin
+
+builtins:  asymmetric-encryption, diffie-hellman, hashing, signing,
+symmetric-encryption
+
+functions: kdf/4, MAC/2
+
+equations: verify(sign(m, ~sk), m, pk(~sk)) = true
+
+/************************/
+/*     RESTRICTIONS     */
+/************************/
+
+// To execute the model with this restriction, use
+//    tamarin-prover -D=single --prove ikev2.spthy
+//  or
+//    tamarin-prover interactive -D=single .
+
+restriction Equality: "All x y #i. Eq(x,y) @ i ==> x = y"
+
+restriction Inequality: "All x #i . Neq(x, x)@i ==> F"
+
+// Add a restriction to ensure that neither
+// party is able to perform a key exchange with themselves
+restriction NoSessionWithSelf:
+"All A #i .   StaticKeysExchange(A, A)@i ==> F
+"
+
+#ifdef single
+
+restriction SingleSession:
+"All A B #i #j . StaticKeysExchange(A, B)@i & StaticKeysExchange(A, B)@j ==> #i = #j  "
+#endif
+
+/************************/
+/*        RULES         */
+/************************/
+
+// =============================== Create Devices ================================== // 
+rule GenerateLTK:
+let pub = pk(~ltk) in
+[Fr(~ltk)] 
+--[Create($P)]-> 
+[
+CreateKeyPair($P, ~ltk, pub), Out(pub)
+]
+
+
+rule LTKeyExchange:
+[CreateKeyPair($A, ~ltka, LTK_A), CreateKeyPair($B, ~ltkb, LTK_B), Fr(~tid)
+]
+--[
+  StaticKeysExchange($A, $B ), 
+  // No Self Session 
+  Neq($A, $B)
+]->
+[!Initial_State($A, $B, LTK_A, LTK_B, ~tid), !KeyPair($A, ~ltka, LTK_A, ~tid), !KeyPair($B, ~ltkb, LTK_B, ~tid)]
+
+// =============================== Threat Model ================================== // 
+
+rule Reveal_ltk:
+[!KeyPair($A, ~ltka, LTK_A, ~tid)]
+--[Reveal_ltk($A, ~tid)]->
+[Out(~ltka)]
+
+
+rule Reveal_DH:
+[CreateDHKeys($A, ~xa, ~tid)]
+--[Reveal_DH($A, ~tid)]->
+[Out(~xa)]
+
+// =============================== INIT ================================== // 
+
+// Arrow 1 from Figure 1
+rule InitA_Nonce:
+let 
+  PK = 'g'^~xa 
+  msg = <'INIT', 'SA_A', PK, ~nA, 'INFO_A'>
+in
+[!Initial_State($A, $B, LTKA, LTKB, ~tid), 
+Fr(~xa),
+Fr(~nA)
+] 
+--[
+  Inits($A, $B, ~nA, PK, ~xa, ~tid)
+]-> [
+Out(msg),
+State_InitA_1($A, $B, ~xa, PK, ~nA, ~tid),
+CreateDHKeys($A, ~xa, ~tid)
+]
+
+// Arrow 2 from Figure 1
+rule InitB_Cookie:    
+[
+In(<'INIT', 'SA_A', PK, ~nA, 'INFO_A'>),
+Fr(~cookie),
+!Initial_State($A, $B, LTKA, LTKB, ~tid)
+]
+--[
+  BInits($B, $A, ~nA, PK, ~cookie, ~tid),
+  Bob_recvs_init_and_sends_cookie(PK, ~nA, ~cookie)
+]->
+[
+Out(<'INIT', ~cookie>),
+State_InitB_1($B, $A, PK, ~nA, ~cookie, ~tid)
+]
+
+
+// Arrow 3 from Figure 1
+rule InitA_Cookie:
+let
+  m = <'INIT', ~cookie, 'SA_A', PK, ~nA, 'INFO_A'>
+in
+[
+  In(<'INIT', ~cookie>), State_InitA_1($A, $B, ~xa, PK, ~nA, ~tid)
+] 
+--[
+  Alice_received_cookie_and_sent_cookie(PK, ~nA, ~cookie),
+  Alice_init(~nA, ~cookie),
+  ARecvsCookieAndSends($A, $B, ~nA, PK, ~xa, ~cookie, ~tid )
+]-> 
+[
+Out(m), State_InitA_2($A, $B, ~xa, PK, ~nA, ~cookie, ~tid)
+]
+
+// Arrow 4 from Figure 1
+rule InitB_Nonce:
+let
+  PKB = 'g'^~xb
+  m = <'INIT', 'SA_B', PKB, ~nB, 'INFO_B'>
+in
+[
+  In(<'INIT', ~cookie, 'SA_A', PKA, ~nA, 'INFO_A'>),
+  State_InitB_1($B, $A, PKA, ~nA, ~cookie, ~tid),
+  Fr(~nB),
+  Fr(~xb)
+]
+--[
+  Bob_sends_nonce(~nB), 
+  Bob_init(~nA, ~cookie),
+  BobRecvsCookieAndSends_nB($B, $A, PKA, PKB, ~xb, ~nA, ~cookie, ~nB, ~tid)
+]->
+[
+Out(m),
+CreateDHKeys($B, ~xb, ~tid),
+State_InitB_2($B, $A, PKA, ~nA, ~cookie, ~xb, PKB, ~nB, ~tid)
+]
+
+
+// =============================== AUTH ================================== // 
+
+// Arrow 5 from Figure 1
+
+rule Auth_A:
+let
+
+  k = PKB^~xa
+  k1 = kdf(k, ~nA, ~nB, '1')
+  k2 = kdf(k, ~nA, ~nB, '2')
+  k3 = kdf(k, ~nA, ~nB, '3')
+  k4 =  kdf(k, ~nA, ~nB, '4')
+  MACA = MAC(pk(~ltk), k3)
+  tracnscriptA = h(<~cookie, 'SA_A', PKA, ~nA, 'INFO_A', ~nB, MACA>)
+  sig = sign(tracnscriptA, ~ltk)
+  
+  msg = <'AUTH', pk(~ltk), sig>
+
+  payload = senc(msg, k1)
+
+in
+[
+In(<'INIT', 'SA_B', PKB, ~nB, 'INFO_B'>),
+State_InitA_2($A, $B, ~xa, PKA, ~nA, ~cookie, ~tid),
+!KeyPair($A, ~ltk, pk(~ltk), ~tid)
+
+]
+--[ Running($A, $B, k, ~tid),
+    Secret_ltk($A, $B, ~ltk, ~tid),
+    Secret_DH($A, $B, k,  ~tid),
+    Neq(PKB, DH_neutral),
+    Neq(PKB, 'g'),
+    A_Auth_1($A, $B, ~nA, ~nB, PKA, PKB, ~xa, ~cookie, k, payload, ~tid),
+    Transcript_A($A, $B, tracnscriptA, ~tid),
+    MSG_Auth1($A, $B, payload, ~tid)
+    
+]->
+[
+Out(payload),
+State_Auth_A($A, $B, ~xa, PKA, PKB, ~nA, ~nB, ~cookie, ~tid, k1, k2, k3, k4, k)
+]
+
+
+// Arrow 6 from Figure 1
+
+rule Auth_B:
+let 
+  k = PKA^~xb
+  k1 = kdf(k, ~nA, ~nB, '1')
+  k2 = kdf(k, ~nA, ~nB, '2')
+  k3 = kdf(k, ~nA, ~nB, '3')
+  k4 = kdf(k, ~nA, ~nB, '4')
+
+  MACA = MAC(LTKA, k3)
+  tracnscriptA = h(<~cookie, 'SA_A', PKA, ~nA, 'INFO_A', ~nB, MACA>)
+
+  MACB = MAC(pk(~ltkb), k4)
+  transcriptB = h(<'SA_A', PKB, ~nB, 'INFO_B', ~nA, MACB>)
+
+  sigB = sign(transcriptB, ~ltkb)
+  msg = <'AUTH', pk(~ltkb), sigB>
+
+  payload = senc(msg, k2)
+
+in
+[ In(senc(<'AUTH', LTKA, sig>, k1)),
+  State_InitB_2($B, $A, PKA, ~nA, ~cookie, ~xb, PKB, ~nB, ~tid),
+  !KeyPair($B, ~ltkb, pk(~ltkb),  ~tid)
+]
+--[Eq(verify(sig, tracnscriptA, LTKA), true),
+   Authenticate($B, $A, ~nB, ~nA, ~cookie),
+   Commit($B, $A, transcriptB, ~tid),
+   Session($B, $A, k),
+   Secret_ltk($B, $A, ~ltkb, ~tid),
+   Secret_DH($B, $A, k, ~tid),
+   B_Auth($A, $B, ~nA, ~nB, PKA, PKB, ~xb, ~cookie, k, senc(<'AUTH', LTKA, sig>, k1), payload, ~tid),
+    Transcript_B($B, $A, transcriptB,  ~tid, 'B') ,
+    Transcript_A($B, $A, tracnscriptA, ~tid),
+    Running( $B, $A, k, ~tid),
+    MSG_Auth1($B,$A,  senc(<'AUTH', LTKA, sig>, k1), ~tid),
+    MSG_Auth2($B,$A,  payload, ~tid)
+
+]-> 
+[
+  Out(payload),
+  B_State($B, $A, ~xb, PKB, PKA, ~nB, ~nA, ~cookie, ~tid, k, k1, k2, k3, k4)
+
+]
+
+// This rule doesn't explicitly have an arrow in Figure 1 but is implied by the signature and 
+// the sending of the message in Arrow 6
+rule A_finishes_Auth:
+let
+MACB = MAC(LTKB, k4)
+transcriptB = h(<'SA_A', PKB, ~nB, 'INFO_B', ~nA, MACB>)
+
+in
+[!Initial_State($A, $B, LTKA, LTKB, ~tid),
+  State_Auth_A($A, $B, ~xa, PKA, PKB, ~nA, ~nB, ~cookie, ~tid, k1, k2, k3, k4, k),
+  In(senc(<'AUTH', LTKB, sigB>, k2))
+]
+--[
+  Eq(verify(sigB, transcriptB, LTKB), true ),
+  Session($A, $B, k),
+  A_Auth2($A, $B, ~nA, ~nB, PKA, PKB, ~xa, ~cookie, k, senc(<'AUTH', LTKB, sigB>, k2), ~tid),
+  Transcript_B($A, $B, transcriptB, ~tid, 'A'),
+  Commit($A, $B, transcriptB, ~tid),
+  MSG_Auth2($A, $B, senc(<'AUTH', LTKB, sigB>, k2), ~tid)
+
+
+]->
+[A_State($A, $B, ~xa, PKA, PKB, ~nA, ~nB, ~cookie, ~tid, k1, k2, k3, k4, k)]
+
+/************************/
+/*        LEMMAS        */
+/************************/
+
+
+// (d) Model a sanity check to make sure that both parties are able to reach the end of an
+// execution
+
+// holds
+lemma Reachability_detailed: exists-trace
+"Ex A B nA PKA xa tid cookieB xb nB PKB msg1 msg2 k #i #j #l #m #o #z #u. 
+  Inits(A, B, nA, PKA, xa, tid) @i
+& BInits(B, A, nA, PKA, cookieB, tid)@j
+& ARecvsCookieAndSends(A, B, nA, PKA, xa, cookieB, tid )@l
+& BobRecvsCookieAndSends_nB(B, A, PKA, PKB, xb, nA, cookieB, nB, tid)@m
+& A_Auth_1(A, B, nA, nB, PKA, PKB, xa, cookieB, k, msg1, tid)@o
+& B_Auth(A, B, nA, nB, PKA, PKB, xb, cookieB, k, msg1, msg2, tid)@z
+& A_Auth2(A, B, nA, nB, PKA, PKB, xa, cookieB, k, msg2, tid)@u
+& not(Ex #r . Reveal_DH(A, tid)@r)
+& not(Ex #r . Reveal_ltk(A, tid)@r)
+& not(Ex #r . Reveal_DH(B, tid)@r)
+& not(Ex #r . Reveal_ltk(B, tid)@r)
+& #i < #j & #j < #l & #l < #m & #m < #o & #o < #z & #z < #u
+"
+
+// e) Model six different agreement lemmas, where at least two of them should be agreements
+// on sent messages and at least one should be a transcript agreement.
+
+
+// holds
+lemma allivness_A[use_induction]: 
+/*
+A protocol guarantees aliveness
+to an agent a in role A if, whenever a completes a run of the protocol,
+seemingly with b in role B, then b has previously been running the
+protocol.
+*/
+" All A B t tid #i .
+    Commit(A, B, t, tid)@i
+    & not (Ex #r . Reveal_ltk( A, tid ) @r )
+    & not (Ex #r . Reveal_ltk( B , tid) @r )
+    & not (Ex #r . Reveal_DH(B, tid)@r)
+    & not (Ex #r . Reveal_DH(A, tid)@r)
+
+==> (Ex #j . Create( B ) @j & j < i )
+"
+// holds
+lemma allivness_B[use_induction]: 
+" All A B t tid #i .
+    Commit(B, A,  t,  tid)@i
+    & not (Ex #r . Reveal_ltk( A , tid) @r )
+    & not (Ex #r . Reveal_ltk( B , tid) @r )
+    & not (Ex #r . Reveal_DH(B, tid)@r)
+    & not (Ex #r . Reveal_DH(A, tid)@r)
+==> (Ex #j . Create( A ) @j & j < i )
+"
+
+// No Result
+lemma weak_agreement_A:
+/*
+A protocol guarantees weak agreement
+to an agent a in role A if, whenever a completes a run of the protocol,
+seemingly with b in role B, then b has previously been running the
+protocol, seemingly with a
+*/
+" All A B t tid #i .
+    Commit(A, B, t, tid) @i
+    & not (Ex #r . Reveal_ltk( A , tid) @r )
+    & not (Ex #r . Reveal_ltk( B , tid) @r )
+    & not (Ex #r . Reveal_DH(B, tid)@r)
+    & not (Ex #r . Reveal_DH(A, tid)@r)
+
+  ==> (Ex m #j . Running(B, A, m, tid)@j & j < i )
+"
+
+
+lemma non_injective_agreement_on_transcriptB[use_induction]:
+" All A B t tid #i .
+    Transcript_B(A, B, t, tid, 'A') @i
+    & not (Ex #r . Reveal_ltk( A , tid) @r )
+    & not (Ex #r . Reveal_ltk( B , tid) @r )
+    & not (Ex #r . Reveal_DH(B, tid)@r)
+    & not (Ex #r . Reveal_DH(A, tid)@r)
+  ==> (Ex  #j . Transcript_B(B, A, t, tid, 'B')@j & j < i )
+"
+
+lemma non_injective_agreement_on_MSG_from_Auth_A[use_induction]:
+" All A B m tid #i .
+      MSG_Auth1(B, A,  m, tid)@i
+    & not (Ex #r . Reveal_ltk( A , tid) @r )
+    & not (Ex #r . Reveal_ltk( B , tid) @r )
+    & not (Ex #r . Reveal_DH(B, tid)@r)
+    & not (Ex #r . Reveal_DH(A, tid)@r)
+  ==> (Ex  #j . MSG_Auth1( A, B, m, tid) @j & j < i )
+"
+
+lemma non_injective_agreement_on_Auth_B[use_induction]:
+" All A B m tid #i .
+      MSG_Auth2(A, B,  m, tid) @i
+    & not (Ex #r . Reveal_ltk( A , tid) @r )
+    & not (Ex #r . Reveal_ltk( B , tid) @r )
+    & not (Ex #r . Reveal_DH(B, tid)@r)
+    & not (Ex #r . Reveal_DH(A, tid)@r)
+  ==> (Ex  #j . MSG_Auth2(B, A,  m, tid)@j & j < i )
+"
+
+// No Result 
+lemma Secrecy_ltk:
+"All A B k tid #i .
+  Secret_ltk(A, B, k, tid) @i
+  ==> not(Ex #j . K( k ) @j ) 
+  | not (Ex #r . Reveal_ltk( A, tid ) @r )
+  | not (Ex #r . Reveal_ltk( B , tid) @r )
+  | not (Ex #r . Reveal_DH(B, tid)@r)
+  | not (Ex #r . Reveal_DH(A, tid)@r)
+"
+
+// No Result
+lemma Secrecy_DH:
+"All A B k tid #i .
+  Secret_DH(A, B, k, tid) @i
+  ==>
+   not(Ex #j . K( k ) @j ) 
+  | not (Ex #r . Reveal_ltk( A , tid) @r )
+  | not (Ex #r . Reveal_ltk( B , tid) @r )
+  | not (Ex #r . Reveal_DH(B, tid)@r)
+  | not (Ex #r . Reveal_DH(A, tid)@r)"
+
+// (g) Run the protocol with multiple sessions. Explain the differences in lemma proofs. If a
+// lemma does not hold, describe the attack.
+end

@@ -1,0 +1,521 @@
+ /*
+   Protocol:    SSH
+   Modeler:     Moustafa Said 7024414, Athul Dhanesh 7058434
+   Date:        March 2026
+
+   Status:      WIP
+
+   Description of protocol.
+*/
+
+// Impoortant note: This model sometimes times out in derivation checks causing a wellformdness error.
+//                  On Ubuntu 24.04 with intel i9 and 32 GB RAM, only the first try causes the error, 
+//                  while later tries successfully pass in time.  
+ 
+theory SSH // DO NOT CHANGE!
+begin
+
+builtins:  asymmetric-encryption, diffie-hellman, hashing, signing, symmetric-encryption , natural-numbers
+
+functions: hmac/2
+
+equations: verify(sign(m, ~sk), m, pk(~sk)) = true
+
+/************************/
+/*     RESTRICTIONS     */
+/************************/
+
+restriction Equality: "All x y #i. Eq(x,y) @ i ==> x = y"
+
+restriction NonEquality: "All x  #i. Neq(x,x) @ i ==> F"
+
+restriction InitialKeyExchaneOnlyOnce:
+"All  C S id1 id2 tag #i #j . CommitKEX(C, S, id1, tag)@i & CommitKEX(C, S, id2, tag)@j & not(C=S) ==> #i=#j "
+
+/************************/
+/*        RULES         */
+/************************/
+
+
+/*========================= Threat Model =========================*/
+
+rule Reveal_ltk:
+[ LTKLEAK($P, session_hash, ~sk)] --[Reveal_ltk($P, session_hash)]-> [Out(~sk)]
+
+rule Reveal_DH:
+[DH($P, ~k, sess_id)] --[Reveal_DH($P, sess_id)]-> [Out(~k)]
+
+
+/*========================= Init =================================*/
+
+// The server generates public key and the Client has a record of public keys it trusts.
+rule GenKeyServer:
+  [ Fr(~sk) ]
+  --[CreateServer($S)]->
+  [ !Ltk($S, ~sk), !Pk($S, pk(~sk)), Out(<$S, pk(~sk)>) ]
+
+rule CreateClient:
+[Fr(~tid)] 
+--[CreateClient($C)]-> 
+[
+  ClientCreated($C, ~tid)
+]
+
+
+// The Client has a record of trusted servers public keys. This is used later when the Server sends its public key to verify the signature
+rule ClientsLocalRecord:
+[  ClientCreated($C, ~tid), !Pk($S, PkS)
+]
+--[ClientTrustsServer($S, $C, ~tid)]->
+[
+  !ClientTrusts($C, $S, PkS, ~tid)
+]
+
+
+
+/*========================= key exchange =========================*/
+
+/*
+* KEXINIT as described in 7.1 in the RFC
+*/
+
+
+// RFC says sequence numbers MUST start with zero, but tamarin doesn't support zero, so we start with One:
+//    Rule Client_Start: 
+//    Failed to derive Variable(s): %0
+rule Client_KEXINIT:
+let 
+  msg = <~cookie, 'SSH_MSG_KEXINIT', 'Algorithms_Client', $C>
+in
+[Fr(~cookie), 
+  !ClientTrusts($C, $S, pkS, ~tid)
+  
+]
+--[ClientStarted_action($C, $S, msg)]->
+[ Out(msg),
+  // seq#:  C, S
+  ClientStarted($C, $S, ~cookie, 'Client', ~tid, %1 %+ %1, %1 )
+]
+
+rule Server_KEXINIT:
+let 
+  msg_in = <~cookie_in, 'SSH_MSG_KEXINIT', 'Algorithms_Client', $C>
+  msg = <~cookie, 'SSH_MSG_KEXINIT', 'Algorithms_Server', $S>
+in
+[ In(msg_in),
+  Fr(~cookie)
+]
+--[ServerStarted_action($S, $C, msg_in, msg)]->
+[ Out(msg),
+  ServerStarted($S, $C, ~cookie, ~cookie_in, 'server', %1 %+ %1, %1 %+ %1)
+]
+
+/*
+* KEXDH_INIT as described in 8 and 7.2 in the RFC
+*/
+
+// KEXINITD_INIT
+rule Client_DH:
+let 
+  msg_in = <~cookie_in, 'SSH_MSG_KEXINIT', 'Algorithms_Server', $S>
+  gx = 'g'^~x
+  msg = <'KEXDH_INIT', gx, $C>
+in
+[ In(<~cookie_in, 'SSH_MSG_KEXINIT', 'Algorithms_Server', $S>),
+  ClientStarted($C, $S, ~cookie, 'Client', ~tid, %seq_out , %seq_in),
+  //!ClientTrusts($C, $S, pkS, ~tid),
+  Fr(~x)
+]
+--[ClientStartsDH($C, $S, msg_in, msg, gx)]->
+[Out(msg), 
+  State_Client_DH($C, $S, ~cookie, ~cookie_in, ~x, gx, $C, 'Client', ~tid, %seq_out %+ %1, %seq_in %+ %1)
+]
+
+
+rule Server_DH:
+let
+  gy = 'g'^~y
+  k = gx^~y 
+  session_hash = h(<$C, $S, pk(~sk), gx, gy, k >)
+  sig = sign(session_hash, ~sk)
+  msg = <'KEXDH_REPLY', pk(~sk), gy, sig>
+
+  // Encryption Keys
+  IV0_CS = h(<k, session_hash, 'A', session_hash>)
+  IV0_SC = h(<k, session_hash, 'B', session_hash>)
+  cipher_key_CS = h(<k, session_hash, 'C', session_hash>)
+  cipher_key_SC = h(<k, session_hash, 'D', session_hash>)
+  mac_key_CS = h(<k, session_hash, 'E', session_hash>)
+  mac_key_SC = h(<k, session_hash, 'F', session_hash>)
+
+in
+[ In(<'KEXDH_INIT', gx, $C>),
+  ServerStarted($S, $C, ~cookie, ~cookie_in, 'server', %seq_out, %seq_in),
+  !Ltk($S, ~sk), 
+  !Pk($S, pk(~sk)),
+  Fr(~y)
+]
+--[
+  CommitKEX($S, $C, session_hash, 'server'),
+  Secret( $S, $C, k, 'server', k),
+  Neq(DH_neutral, gx),
+  Neq('g', gx)
+]->
+[ Out(msg),
+  DH($S, ~y, session_hash),
+  LTKLEAK($S, session_hash, ~sk),
+  ServerState($S, $C, ~cookie, ~cookie_in, gx, ~y, gy, k, ~sk, pk(~sk), 'server', session_hash, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out %+ %1, %seq_in %+ %1 )
+]
+
+
+rule Client_VerifyDh:
+let
+  k = gy^~x 
+  session_hash = h(<$C, $S, pkS, gx, gy, k>)
+  
+  // Encryption keys
+  IV0_CS = h(<k, session_hash, 'A', session_hash>)
+  IV0_SC = h(<k, session_hash, 'B', session_hash>)
+  cipher_key_CS = h(<k, session_hash, 'C', session_hash>)
+  cipher_key_SC = h(<k, session_hash, 'D', session_hash>)
+  mac_key_CS = h(<k, session_hash, 'E', session_hash>)
+  mac_key_SC = h(<k, session_hash, 'F', session_hash>)
+in
+[  In(<'KEXDH_REPLY', pkS, gy, sig>), 
+  // assuming known locally 
+  !ClientTrusts($C, $S, pkS, ~tid),
+  State_Client_DH($C, $S, ~cookie, ~cookie_in, ~x, gx, $C,  'Client', ~tid, %seq_out, %seq_in)
+]
+--[Eq(verify(sig, session_hash, pkS), true),
+  CommitKEX($C, $S, session_hash, 'Client'),
+  Secret($C, $S, k, 'Client', k),
+  ClientCommits($C, $S, session_hash)
+]->
+[  DH($C, ~x, session_hash),
+  ClientState(~tid, $C, $S, ~cookie, ~cookie_in, ~x, gx, gy, pkS, k, $C,  'Client', session_hash, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in %+ %1 )
+]
+
+
+//--------------------------------- Key Re-exchange -------------------------------------//
+/*
+* Key Re-exchange as described in 9 in the RFC.
+* 
+* This model, in it's current state allows only the client to initiate a key re-exchange. 
+* However, according to the RFC, both parties may initate a key re-exchange but must preserve
+* roles (i.e. server remain server and client remains client)
+*/
+
+
+rule Client_Rekey_DH_Init:
+let
+  gx_new = 'g'^~x_new
+  msg = <'REKEY_KEXDH_INIT', gx_new, $C>
+  
+  // Encrypt and MAC using CURRENT established keys
+  enc_msg = senc(msg, cipher_key_CS)
+  mac_tag = hmac(<%seq_out, msg>, mac_key_CS) 
+in
+[ 
+  ClientState(~tid, $C, $S, ~cookie, ~cookie_in, ~x, gx, gy, pkS, k, $C,  'Client', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in),
+  Fr(~x_new)
+]
+--[
+   RekeyInitClient($C, $S, session_id),
+   MsgSent(%seq_out, mac_tag, session_id) 
+  ]->
+[
+  Out( <enc_msg, mac_tag> ),
+  // Save current keys in the wait state to decrypt the upcoming server reply
+  Client_WaitingForReKeyReply($C, $S, ~cookie, ~cookie_in, ~x_new, gx_new, gy, pkS, k, $C,  'Client', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out %+ %1, %seq_in)
+]
+
+
+rule Server_Rekey_DH_Reply:
+let
+  msg_in = <'REKEY_KEXDH_INIT', gx_new, $C>
+  
+
+  gy_new = 'g'^~y_new
+  k_new = gx_new^~y_new
+  
+  // Compute NEW exchange hash (H)
+  session_hash_new = h(<$C, $S, pk(~sk), gx_new, gy_new, k_new>)
+  sig_new = sign(session_hash_new, ~sk)
+  
+  msg_out = <'REKEY_KEXDH_REPLY', pk(~sk), gy_new, sig_new>
+  
+  // Server's reply is STILL encrypted with the OLD keys
+  enc_msg_out = senc(msg_out, cipher_key_SC)
+  mac_tag_out = hmac(<%seq_out, msg_out>, mac_key_SC)
+  
+  // Derive NEW keys using k_new, session_hash_new (H), and the ORIGINAL session_id
+  new_cipher_key_CS = h(<k_new, session_hash_new, 'C', session_id>)
+  new_cipher_key_SC = h(<k_new, session_hash_new, 'D', session_id>)
+  new_mac_key_CS = h(<k_new, session_hash_new, 'E', session_id>)
+  new_mac_key_SC = h(<k_new, session_hash_new, 'F', session_id>)
+in
+[
+  ServerState($S, $C, ~cookie, ~cookie_in, gx, ~y, gy, k, ~sk, pk(~sk), 'server', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in ) , 
+  Fr(~y_new),
+  In( <senc( msg_in, cipher_key_CS), hmac(<%seq_in, msg_in>, mac_key_CS )> ),
+  
+]
+--[ 
+  CommitRekey($S, $C, session_hash_new, 'server'),
+  MsgSent(%seq_out, mac_tag_out, session_id),
+  MsgRecv(%seq_in, hmac(<%seq_in, msg_in>, mac_key_CS ), session_id) 
+]->
+[
+  Out( <enc_msg_out, mac_tag_out> ),
+  // Server transitions directly to the NEW keys for future traffic
+  ServerState($S, $C, ~cookie, ~cookie_in, gx_new, ~y_new, gy_new, k_new, ~sk, pk(~sk), 'server', session_id, session_hash_new, IV0_CS, IV0_SC, new_cipher_key_CS, new_cipher_key_SC, new_mac_key_CS, new_mac_key_SC, %seq_out %+ %1, %seq_in %+ %1)  
+]
+
+
+
+rule Client_Rekey_VerifyDh:
+let
+  msg_in = <'REKEY_KEXDH_REPLY', pkS, gy_new, sig_new>
+  
+  // Compute new DH shared secret and NEW exchange hash (H)
+  k_new = gy_new^~x_new 
+  session_hash_new = h(<$C, $S, pkS, gx_new, gy_new, k_new>)
+  
+  // Derive the NEW keys identically using the ORIGINAL session_id
+  new_cipher_key_CS = h(<k_new, session_hash_new, 'C', session_id>)
+  new_cipher_key_SC = h(<k_new, session_hash_new, 'D', session_id>)
+  new_mac_key_CS = h(<k_new, session_hash_new, 'E', session_id>)
+  new_mac_key_SC = h(<k_new, session_hash_new, 'F', session_id>)
+in
+[ 
+  Client_WaitingForReKeyReply($C, $S, ~cookie, ~cookie_in, ~x_new, gx_new, gy, pkS, k, $C,   'Client', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in),
+  !ClientTrusts($C, $S, pkS, ~tid),
+  
+  // Verify MAC and decrypt Server's reply using OLD keys
+  In( <senc(msg_in, cipher_key_SC), hmac(<%seq_in, msg_in>, mac_key_SC)> )
+]
+--[ 
+  Eq(verify(sig_new, session_hash_new, pkS), true),
+  CommitRekey($C, $S, session_hash_new, 'Client'),
+  MsgRecv(%seq_in, hmac(<%seq_in, msg_in>, mac_key_SC), session_id) 
+
+]->
+[  
+  ClientState(~tid, $C, $S, ~cookie, ~cookie_in, ~x_new, gx_new, gy_new, pkS, k_new, $C,   'Client', session_id, session_hash_new, IV0_CS, IV0_SC, new_cipher_key_CS, new_cipher_key_SC, new_mac_key_CS, new_mac_key_SC, %seq_out, %seq_in %+ %1)
+]
+
+
+
+/*========================= Service Request =========================*/
+
+/*
+*
+* RFC section 10
+* 
+*/
+
+// not reachable
+rule Client_Send_Service_request:
+let
+    cipher = senc('service-request', cipher_key_CS)
+    mac = hmac(<%seq_out, 'service-request'>, mac_key_CS)
+    msg = <cipher, mac>
+in
+[ClientState(~tid, $C, $S, ~cookie, ~cookie_in, ~x, gx, gy, pkS, k, $C,  'Client', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in )
+]
+
+--[
+  ClientSendsServiceRequest($C, $S, msg),
+  Client_Sent_Service_request($C, $S, msg),
+  MsgSent(%seq_out, mac, session_id) 
+
+]->
+[Out(<cipher, mac>),
+  ClientState(~tid, $C, $S, ~cookie, ~cookie_in, ~x, gx, gy, pkS, k, $C, 'Client', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out %+ %1, %seq_in )
+]
+
+//
+// Service accepted 
+//
+
+rule Server_Accept_Service_Request:
+let  
+  payload = senc('service-request', cipher_key_CS)
+  mac_in = hmac(<%seq_in, 'service-request'>, mac_key_CS)
+
+  payload_out = senc('service-accept', cipher_key_SC)
+  mac_out = hmac(<%seq_out, 'service-accept'>, mac_key_SC)
+in
+[In(<payload, mac_in>),
+  ServerState($S, $C, ~cookie, ~cookie_in, gx, ~y, gy, k, ~sk, pk(~sk), 'server', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in )
+]
+--[
+  ServerAcceptsService($S, $C, <payload, mac_in>),
+  ServerRecvServiceRequest($S, $C, <payload, mac_in>),
+  MsgSent(%seq_out, mac_out, session_id),
+  MsgRecv(%seq_in, mac_in, session_id) 
+
+]->
+[  ServerState($S, $C, ~cookie, ~cookie_in, gx, ~y, gy, k, ~sk, pk(~sk), 'server', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out %+ %1, %seq_in %+ %1 ),
+  Out(<payload_out, mac_out>)
+]
+
+// The rules below cause a wellformdness error. Therefore they are commented out
+
+// #ifdef service 
+
+// Up to here is reachable.
+// rule Client_recvs_Accept_service_request:
+// let
+// payload_in = senc('service-accept', cipher_key_SC)
+// mac_in = hmac(<%seq_in,'service-accept' >, mac_key_SC)
+
+// in
+// [In(<payload_in, mac_in>),
+//   ClientState(~tid, $C, $S, ~cookie, ~cookie_in, ~x, gx, gy, pkS, k, $C,  'Client', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in )
+// ]
+// --[ClientRecvAcceptance($C, $S, cipher_key_SC)]->
+// [  ClientState(~tid, $C, $S, ~cookie, ~cookie_in, ~x, gx, gy, pkS, k, $C,   'Client', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in %+ %1 )
+// ]
+
+
+// // 
+// // Service is rejected and disconnection message is sent
+// //
+
+// rule Server_rejects_Service_Request:
+// let  
+//   payload = senc('service-request', cipher_key_CS)
+//   mac_in = hmac(<%seq_in, 'service-request'>, mac_key_CS)
+
+//   payload_out = senc('DISCONNECT', cipher_key_SC)
+//   mac_out = hmac(<%seq_out, 'DISCONNECT'>, mac_key_SC)
+// in
+// [In(<payload, mac_in>),
+//   ServerState($S, $C, ~cookie, ~cookie_in, gx, ~y, gy, k, ~sk, pk(~sk), 'server', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in )
+// ]
+// --[]->
+// [ 
+//   // Disconnection = forget state
+//   Out(<payload_out, mac_out>)
+// ]
+
+
+
+
+//================================================== Disconnection =============================/
+
+// rule ClientSendsDisconnection:
+// [  ClientState(~tid, $C, $S, ~cookie, ~cookie_in, ~x, gx, gy, pkS, k, $C, 'Client', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in )
+// ]
+// --[Disconnected($C, $S, session_id)]->
+// [Out(<senc('DISCONNECT', cipher_key_CS), hmac(<%seq_out, 'DISCONNECT'>, mac_key_CS)>)]
+
+// rule ServerSendsDisconnection:
+// [
+//   ServerState($S, $C, ~cookie, ~cookie_in, gx, ~y, gy, k, ~sk, pk(~sk), 'server', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in )
+
+// ]
+// --[Disconnected($S, $C, session_id)]->
+// [Out(<senc('DISCONNECT', cipher_key_SC), hmac(<%seq_out, 'DISCONNECT'>, mac_key_SC)>)] 
+
+// rule Client_recvs_Disconnect:
+
+// [In(<senc('DISCONNECT', cipher_key_SC), hmac(<%seq_in, 'DISCONNECT'>, mac_key_SC)>),
+//   ClientState(~tid, $C, $S, ~cookie, ~cookie_in, ~x, gx, gy, pkS, k, $C, 'Client', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in )
+// ]
+// -->
+// [
+//   // Disonnection = forget state
+// ]
+
+// rule Server_recvs_Disconnect:
+// [
+//   In(<senc('DISCONNECT', cipher_key_SC), hmac(<%seq_in, 'DISCONNECT'>, mac_key_SC)>),
+//   ServerState($S, $C, ~cookie, ~cookie_in, gx, ~y, gy, k, ~sk, pk(~sk), 'server', session_id, session_hash, IV0_CS, IV0_SC, cipher_key_CS, cipher_key_SC, mac_key_CS, mac_key_SC, %seq_out, %seq_in )
+// ]
+// --[]->
+// [
+  
+// ]
+// #endif
+
+/************************/
+/*        LEMMAS        */
+/************************/
+
+// Works
+lemma SanityCheck_KeyExchange: exists-trace
+"Ex C S sh  #i #j .
+    CommitKEX(S, C, sh, 'server') @i 
+  & CommitKEX(C, S, sh, 'Client') @j 
+  & not(Ex #r .Reveal_DH(C, sh) @r)
+  & not(Ex #r .Reveal_DH(S, sh) @r)
+  & not(Ex #r .Reveal_ltk(S, sh) @r)
+  & i < j
+"
+
+// No result (i.e. No result from tamarin after running it until it consumed all memory resources)
+lemma SanityCheck_ReKeyExchange: exists-trace
+"Ex C S sh #i #j .
+    CommitRekey(S, C, sh, 'server') @i 
+  & CommitRekey(C, S, sh, 'Client') @j 
+  & not(Ex #r .Reveal_DH(C, sh) @r)
+  & not(Ex #r .Reveal_DH(S, sh) @r)
+  & not(Ex #r .Reveal_ltk(S, sh) @r)
+  & i < j
+"
+
+// No result 
+lemma SanityServiceRequest: exists-trace
+"Ex C S m  #i . // k2 .
+   ClientSendsServiceRequest(C, S, m) @i
+  //  //ServerAcceptsService(S, C, m) @j
+  // // ServerAcceptsService(S, C, k1) @i 
+  //  ClientRecvAcceptance(C, S, m) @j
+  // & i < j
+"
+
+// Doesn't hold: the "trace" shows another party C.2 reveals it's key x.2 and this leads to attacker being able to 
+// start the session with the server as a party C whose key is x. Since C is public and C.2 revealed x.2 and attacker 
+// didn't learn x, this indicates an issue of binding sessions in the model.  
+lemma Secrecy_server: 
+"All C S  k dh #i .
+  Secret(S, C, k, 'server', dh)@i 
+  ==>
+  not(Ex #j . K(k)@j) 
+  | (Ex #r .Reveal_DH(C, k) @r)
+  | (Ex #r .Reveal_DH(S, k) @r)
+  | (Ex #r .Reveal_ltk(S, k) @r)
+   
+"
+
+// No result
+lemma Secrecy_client: 
+"All C S  k dh  #i .
+  Secret( C,S, k, 'Client', dh)@i 
+  ==>
+  not(Ex #j . K(k)@j) 
+  | (Ex sh #r .Reveal_DH(C, sh) @r)
+  | (Ex sh #r .Reveal_DH(S, sh) @r)
+  | (Ex sh #r .Reveal_ltk(S, sh) @r)
+   
+"
+
+// No result
+lemma non_injective_agreement[use_induction]:
+"All C S k  #i .
+    CommitKEX(C, S, k, 'Client') @i  
+==> (Ex #j . CommitKEX(S, C, k, 'server')@j & j < i)
+| (Ex k #r .Reveal_DH(C, k) @r)
+| (Ex k #r .Reveal_DH(S, k) @r)
+| (Ex  #r .Reveal_ltk(S, k) @r)
+"
+
+
+// No result
+lemma rechabilityrekeyclientinit:exists-trace
+"Ex C S session_id #i.
+	RekeyInitClient(C, S, session_id) @#i"
+	
+end
